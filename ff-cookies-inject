@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Inject Firefox cookies into Chrome via CDP and navigate to a URL.
+
+Uses Storage.setCookies (more reliable than Network.setCookies for bulk injection).
+Writes directly to the cookie jar — no Network.enable needed.
+
+Usage:
+  ff-cookies-inject reddit.com https://www.reddit.com
+  CDP_WS=ws://127.0.0.1:9222/... ff-cookies-inject github.com https://github.com
+"""
+import json
+import asyncio
+import websockets
+import subprocess
+import sys
+import os
+
+
+async def main(domain, url):
+    # Export cookies from Firefox
+    result = subprocess.run(
+        [os.path.join(os.path.dirname(__file__), "ff-cookies-export"), domain],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(f"Export error: {result.stderr}", flush=True)
+        sys.exit(1)
+    cookies = json.loads(result.stdout)
+    print(f"Exported {len(cookies)} cookies for {domain}", flush=True)
+
+    # CDP WebSocket endpoint (default: iMac Chrome)
+    cdp_ws = os.environ.get(
+        "CDP_WS",
+        "ws://192.168.1.5:9223/devtools/browser/d7292860-930e-48f1-9dd9-428171d2552f",
+    )
+
+    async with websockets.connect(cdp_ws) as ws:
+        # Drain any pending events
+        await drain(ws)
+
+        # Create a new page tab
+        await ws.send(json.dumps({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}))
+        resp = json.loads(await ws.recv())
+        tid = resp["result"]["targetId"]
+        print(f"Tab: {tid}", flush=True)
+        await drain(ws)
+
+        # Attach to target with flatten=True (sessionId in responses)
+        await ws.send(json.dumps({"id": 2, "method": "Target.attachToTarget", "params": {"targetId": tid, "flatten": True}}))
+        sid = None
+        for _ in range(3):
+            msg = json.loads(await ws.recv())
+            if msg.get("id") == 2 and "result" in msg:
+                sid = msg["result"]["sessionId"]
+                break
+            elif msg.get("method") == "Target.attachedToTarget":
+                sid = msg["params"]["sessionId"]
+        if not sid:
+            print("No session", flush=True)
+            sys.exit(1)
+        print(f"Session: {sid}", flush=True)
+        await drain(ws)
+
+        # Format cookies for CDP
+        cdp_cookies = []
+        for c in cookies:
+            entry = {"name": c["name"], "value": c["value"], "domain": c["domain"], "path": c.get("path", "/")}
+            for k in ("secure", "httpOnly", "sameSite", "expires"):
+                if k in c:
+                    entry[k] = c[k]
+            cdp_cookies.append(entry)
+
+        # Storage.setCookies — writes directly to cookie jar, no Network.enable needed
+        await ws.send(json.dumps({
+            "id": 3,
+            "sessionId": sid,
+            "method": "Storage.setCookies",
+            "params": {"cookies": cdp_cookies},
+        }))
+        resp = json.loads(await ws.recv())
+        if "error" in resp:
+            print(f"Cookie injection FAILED: {resp['error']}", flush=True)
+            sys.exit(1)
+        print(f"Injected {len(cdp_cookies)} cookies", flush=True)
+        await drain(ws)
+
+        # Navigate
+        await ws.send(json.dumps({
+            "id": 4, "sessionId": sid, "method": "Page.navigate", "params": {"url": url},
+        }))
+        resp = json.loads(await ws.recv())
+        frame_id = resp.get("result", {}).get("frameId", "?")
+        print(f"Navigating to {url} (frame={frame_id})", flush=True)
+
+        # Wait for page to render
+        await asyncio.sleep(5)
+
+        # Verify page title
+        await ws.send(json.dumps({
+            "id": 5, "sessionId": sid, "method": "Runtime.evaluate",
+            "params": {"expression": "document.title"},
+        }))
+        resp = json.loads(await ws.recv())
+        title = resp.get("result", {}).get("result", {}).get("value", "NO TITLE")
+        print(f"\n✅ Page title: {title}", flush=True)
+
+        # Verify cookies persisted
+        await ws.send(json.dumps({
+            "id": 6, "sessionId": sid, "method": "Storage.getCookies",
+        }))
+        resp = json.loads(await ws.recv())
+        count = len(resp.get("result", {}).get("cookies", []))
+        print(f"Cookies in browser: {count}", flush=True)
+
+
+async def drain(ws, timeout=0.5):
+    """Drain pending WebSocket messages."""
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            await asyncio.wait_for(ws.recv(), 0.05)
+        except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+            break
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        print("Usage: ff-cookies-inject <domain> <url>", file=sys.stderr)
+        sys.exit(1)
+    asyncio.run(main(sys.argv[1], sys.argv[2]))

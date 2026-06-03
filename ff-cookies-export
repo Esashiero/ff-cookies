@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Export Firefox cookies from default profile for CDP or Lightpanda.
+
+Usage:
+  ff-cookies-export github.com              # stdout (JSON array)
+  ff-cookies-export github.com -o cookies.json  # write to file
+
+Output format matches CDP Network.Cookie / Storage.Cookie:
+  [{"name", "value", "domain", "path", "expires", "secure", "httpOnly", "sameSite"}]
+
+Firefox → CDP field mapping:
+  host     → domain
+  expiry   → expires (Firefox ms → seconds)
+  isSecure → secure
+  isHttpOnly → httpOnly
+  sameSite → sameSite (bitfield: 0=None, 1=Lax, 2=Strict)
+"""
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+
+FIREFOX_PROFILE = os.path.expanduser(
+    "~/.mozilla/firefox/xxdbg9sn.Default User/cookies.sqlite"
+)
+
+SAMESITE_MAP = {0: "None", 1: "Lax", 2: "Strict"}
+
+
+def firefox_samesite(raw: int) -> str:
+    """Firefox sameSite is a bitfield; lower 2 bits = SameSite value."""
+    return SAMESITE_MAP.get(raw & 0x03, "None")
+
+
+def export_cookies(domain: str) -> list[dict]:
+    """Export cookies matching `domain` from the Firefox profile."""
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        shutil.copy2(FIREFOX_PROFILE, tmp_path)
+        conn = sqlite3.connect(tmp_path)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT name, value, host, path, expiry,
+                   isSecure, isHttpOnly, sameSite
+            FROM moz_cookies
+            WHERE host LIKE ? OR host = ?
+            ORDER BY host, name
+            """,
+            (f"%{domain}", domain),
+        )
+
+        cookies = []
+        for row in cur.fetchall():
+            expiry_sec = row["expiry"] / 1_000  # Firefox uses milliseconds
+            cookie = {
+                "name": row["name"],
+                "value": row["value"],
+                "domain": row["host"],
+                "path": row["path"],
+            }
+            if row["expiry"] is not None:
+                cookie["expires"] = expiry_sec
+            if row["isSecure"]:
+                cookie["secure"] = True
+            if row["isHttpOnly"]:
+                cookie["httpOnly"] = True
+            same_site = firefox_samesite(row["sameSite"])
+            if same_site != "None":
+                cookie["sameSite"] = same_site
+            cookies.append(cookie)
+
+        conn.close()
+        return cookies
+    finally:
+        os.unlink(tmp_path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Export Firefox cookies for CDP/Lightpanda")
+    parser.add_argument("domain", help="Domain to export cookies for (e.g. github.com)")
+    parser.add_argument("-o", "--output", help="Output file (default: stdout)")
+    args = parser.parse_args()
+
+    cookies = export_cookies(args.domain)
+    output = json.dumps(cookies, indent=2)
+
+    if args.output:
+        with open(args.output, "w") as f:
+            f.write(output)
+        print(f"Exported {len(cookies)} cookies for {args.domain} → {args.output}")
+    else:
+        print(output)
+
+
+if __name__ == "__main__":
+    main()

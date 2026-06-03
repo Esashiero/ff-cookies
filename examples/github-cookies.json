@@ -1,0 +1,31 @@
+[
+  {
+    "name": "_octo",
+    "value": "GH1.1.5037...",
+    "domain": ".github.com",
+    "path": "/",
+    "expires": 1808748344.015,
+    "secure": true,
+    "sameSite": "Lax"
+  },
+  {
+    "name": "user_session",
+    "value": "WIP8dZ4RXx...",
+    "domain": "github.com",
+    "path": "/",
+    "expires": 1781616.833,
+    "secure": true,
+    "httpOnly": true,
+    "sameSite": "Lax"
+  },
+  {
+    "name": "logged_in",
+    "value": "yes",
+    "domain": ".github.com",
+    "path": "/",
+    "expires": 1808762.665,
+    "secure": true,
+    "httpOnly": true,
+    "sameSite": "Lax"
+  }
+]
